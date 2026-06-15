@@ -1,0 +1,43 @@
+sequenceDiagram
+    actor User
+    participant Frontend as React UI
+    participant API as FastAPI Server
+    participant Pipeline as MemoryPipeline
+    participant QP as QueryProcessor
+    participant Router as MemoryRouter
+    participant Ret as Retriever
+    participant STM as ShortTermMemory
+    participant LTM as LongTermMemory
+    participant MMR as MMRReranker
+    participant CTX as ContextBuilder
+    participant LLM as LocalLLM
+
+    User->>Frontend: Uses Chat UI
+    Frontend->>API: POST /api/chat
+    API->>Pipeline: chat(session_id, message)
+    Pipeline->>QP: process(message)
+    QP-->>Pipeline: ProcessedQuery
+    Pipeline->>Router: route(processed_query)
+    Router-->>Pipeline: RoutingDecision
+
+    alt requires_memory
+        Pipeline->>Ret: retrieve(query, routing, session_id)
+        Ret->>STM: get_recent_turns(session_id)
+        STM-->>Ret: List[ChatMessage]
+        Ret->>LTM: search(query, top_k=10)
+        LTM-->>Ret: List[RetrievedChunk]
+        Ret->>MMR: rerank(query, candidates, k=5)
+        MMR-->>Ret: diverse chunks
+        Ret-->>Pipeline: RetrievalResult
+    else skip retrieval
+        Pipeline-->>Pipeline: Empty RetrievalResult
+    end
+
+    Pipeline->>CTX: build(retrieval, history, system_prompt)
+    CTX-->>Pipeline: BuiltContext
+    Pipeline->>LLM: generate_from_context(context, query)
+    LLM-->>Pipeline: LLMResponse
+    Pipeline->>STM: add_message(USER + ASSISTANT)
+    Pipeline-->>API: ChatResponse
+    API-->>Frontend: JSON response
+    Frontend-->>User: Displays Message & Diagnostics

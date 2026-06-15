@@ -1,0 +1,62 @@
+flowchart TD
+    U([User Query]) --> QP
+
+    subgraph QP[Query Processor]
+        IC[Intent Classifier]
+        EE[Entity Extractor]
+        CD[Coreference Detector]
+        MND[Memory Need Detector]
+        QR[Query Rewriter]
+        IC --> MND
+        EE --> MND
+        CD --> MND
+        MND --> QR
+    end
+
+    QP -->|ProcessedQuery| MR
+
+    subgraph MR[Memory Router]
+        RT{Routing Table}
+        RT -->|factual_recall| LTM_R["Route to LTM"]
+        RT -->|conversation| STM_R["Route to STM"]
+        RT -->|project| BOTH_R["Route to STM + LTM"]
+        RT -->|document_qa| EXT_R["Route to LTM + ExtDoc"]
+        RT -->|simple_math| SKIP[Skip Retrieval]
+    end
+
+    MR -->|RoutingDecision| RET
+
+    subgraph RET[Retrieval Pipeline]
+        STM[("Short-Term Memory (chat history)")]
+        LTM[("Long-Term Memory (ChromaDB)")]
+        EXT[("External Docs (chunked)")]
+        STM --> CAND
+        LTM --> CAND
+        EXT --> CAND
+        CAND[Candidate Pool] --> TH[Threshold Filter]
+        TH --> MMR[MMR Re-ranking]
+    end
+
+    RET -->|RetrievalResult| CB
+
+    subgraph CB[Context Builder]
+        MERGE[Merge Sources]
+        DEDUP[Deduplicate]
+        RANK[Rank by Score]
+        TRIM[Token Budget Trim]
+        MERGE --> DEDUP --> RANK --> TRIM
+    end
+
+    CB -->|BuiltContext| LLM
+
+    subgraph LLM[Local LLM]
+        OL["Ollama (llama3.2 / mistral)"]
+        HF["HuggingFace (TinyLlama / LLaMA)"]
+        LC["llama-cpp-python (GGUF models)"]
+    end
+
+    LLM -->|LLMResponse| ANS([Final Answer])
+
+    style U fill:#4f46e5,color:#fff
+    style ANS fill:#059669,color:#fff
+    style SKIP fill:#dc2626,color:#fff
