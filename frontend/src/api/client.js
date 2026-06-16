@@ -1,7 +1,6 @@
-import axios from 'react'; // wait, axios from 'axios'
-import _axios from 'axios';
+import axios from 'axios';
 
-const api = _axios.create({
+const api = axios.create({
   baseURL: 'http://localhost:8080',
   headers: {
     'Content-Type': 'application/json',

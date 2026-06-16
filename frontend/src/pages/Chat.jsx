@@ -29,14 +29,20 @@ export default function Chat() {
     setInput('');
     setMessages(prev => [...prev, { role: 'user', content: userMsg }]);
     setIsLoading(true);
-
     try {
       const response = await chat(sessionId, userMsg);
       setMessages(prev => [...prev, { 
         role: 'assistant', 
         content: response.answer,
-        diagnostics: response.diagnostics,
-        sources: response.sources
+        diagnostics: {
+          routing_decision: response.retrieval_result?.diagnostics?.routing || response.processed_query?.intent || 'N/A',
+          total_latency_ms: response.total_latency_ms || 0,
+          llm_engine: response.llm_response?.model_used || 'N/A'
+        },
+        sources: response.retrieval_result?.chunks?.map(chunk => ({
+          source: chunk.memory_source,
+          similarity: chunk.score
+        })) || []
       }]);
     } catch (error) {
       setMessages(prev => [...prev, { 

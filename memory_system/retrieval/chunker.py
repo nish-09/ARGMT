@@ -150,8 +150,8 @@ class RecursiveChunker(BaseChunker):
 
 class SemanticChunker(BaseChunker):
     """
-    Split on sentence boundaries; merge short sentences until chunk_size.
-    Does NOT require embedding — uses sentence tokenisation only.
+    Split on sentence boundaries using embedding cosine similarity.
+    Calculates similarity gaps and splits at semantic shifts.
     """
 
     _SENT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -165,7 +165,109 @@ class SemanticChunker(BaseChunker):
         super().__init__(chunk_size, chunk_overlap, min_chunk_size)
 
     def chunk(self, text: str, metadata: Optional[dict] = None) -> List[TextChunk]:
-        sentences = self._SENT_RE.split(text)
+        if not text.strip():
+            return []
+
+        # Split on sentence boundaries
+        sentences = [s.strip() for s in self._SENT_RE.split(text) if s.strip()]
+        if len(sentences) <= 1:
+            return [
+                TextChunk(
+                    content=text.strip(),
+                    chunk_index=0,
+                    start_char=0,
+                    end_char=len(text),
+                    metadata=dict(metadata or {}),
+                )
+            ]
+
+        try:
+            import numpy as np
+            from memory_system.retrieval.embeddings import get_embedding_model
+
+            embed_model = get_embedding_model()
+            sentence_embeddings = embed_model.embed(sentences)
+
+            # Calculate cosine similarities between adjacent sentence embeddings
+            similarities = []
+            for i in range(len(sentences) - 1):
+                a = np.array(sentence_embeddings[i], dtype=np.float32)
+                b = np.array(sentence_embeddings[i + 1], dtype=np.float32)
+                norm_a = np.linalg.norm(a)
+                norm_b = np.linalg.norm(b)
+                if norm_a == 0 or norm_b == 0:
+                    sim = 0.0
+                else:
+                    sim = float(np.dot(a, b) / (norm_a * norm_b))
+                similarities.append(sim)
+
+            # Calculate similarity drops (gaps)
+            gaps = [1.0 - sim for sim in similarities]
+
+            # Identify threshold (mean gap + 1.2 * std deviation)
+            if gaps:
+                mean_gap = np.mean(gaps)
+                std_gap = np.std(gaps)
+                threshold = mean_gap + 1.2 * std_gap
+            else:
+                threshold = 1.0
+
+            chunks = []
+            current_sentences = []
+            current_len = 0
+
+            for i, sentence in enumerate(sentences):
+                current_sentences.append(sentence)
+                current_len += len(sentence)
+
+                # Check if we should split
+                should_split = False
+                if i < len(gaps):
+                    if gaps[i] > threshold:
+                        should_split = True
+
+                # Limit max chunk size
+                if current_len >= self.chunk_size:
+                    should_split = True
+
+                if should_split and current_sentences:
+                    content = " ".join(current_sentences)
+                    if len(content) >= self.min_chunk_size or i == len(sentences) - 1:
+                        chunks.append(content)
+                        current_sentences = []
+                        current_len = 0
+
+            if current_sentences:
+                chunks.append(" ".join(current_sentences))
+
+            result: List[TextChunk] = []
+            cursor = 0
+            for idx, chunk_text in enumerate(chunks):
+                start = text.find(chunk_text, cursor)
+                if start == -1:
+                    start = cursor
+                end = start + len(chunk_text)
+                cursor = max(cursor, end - self.chunk_overlap)
+                result.append(
+                    TextChunk(
+                        content=chunk_text.strip(),
+                        chunk_index=idx,
+                        start_char=start,
+                        end_char=end,
+                        metadata=dict(metadata or {}),
+                    )
+                )
+            return self._filter_small(result)
+
+        except Exception as exc:
+            logger.warning(
+                f"[SemanticChunker] Embedding-based split failed, falling back to rule-based: {exc}"
+            )
+            return self._chunk_fallback(text, sentences, metadata)
+
+    def _chunk_fallback(
+        self, text: str, sentences: List[str], metadata: Optional[dict] = None
+    ) -> List[TextChunk]:
         result: List[TextChunk] = []
         idx = 0
         current = ""
@@ -191,7 +293,6 @@ class SemanticChunker(BaseChunker):
                         )
                     )
                     idx += 1
-                    # Overlap: keep last sentence
                     cursor = max(0, end - self.chunk_overlap)
                 current = sent
 
