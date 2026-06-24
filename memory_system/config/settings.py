@@ -1,13 +1,19 @@
 """
 Global configuration for the Memory System.
 Uses Pydantic Settings for environment-variable-driven configuration.
+
+ARGMT Extensions
+----------------
+* ARGMTConfig          — adaptive scoring weights and learning rate
+* ConsolidationConfig  — consolidation engine thresholds and scheduling
+* RetrievalDepthConfig — dynamic top-k per intent type
 """
 
 from __future__ import annotations
 
 from enum import Enum
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,7 +42,7 @@ class ChunkingStrategy(str, Enum):
 
 
 # ---------------------------------------------------------------------------
-# Sub-configs
+# Sub-configs (existing)
 # ---------------------------------------------------------------------------
 
 class ChromaDBConfig(BaseSettings):
@@ -176,6 +182,189 @@ class ObservabilityConfig(BaseSettings):
 
 
 # ---------------------------------------------------------------------------
+# ARGMT: New Sub-configs
+# ---------------------------------------------------------------------------
+
+
+class ARGMTConfig(BaseSettings):
+    """
+    Configuration for the Adaptive Relevance Scoring Engine.
+
+    Scoring formula:
+        FinalScore = w1·SemanticSim + w2·RecencyScore + w3·ImportanceScore + w4·FrequencyScore
+
+    Weights must sum to 1.0. They are normalised at runtime if they don't.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="ARGMT_", extra="ignore")
+
+    # Scoring weights
+    w1_semantic: float = Field(
+        default=0.40,
+        ge=0.0,
+        le=1.0,
+        description="Weight for semantic similarity component",
+    )
+    w2_recency: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description="Weight for recency score component",
+    )
+    w3_importance: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description="Weight for importance score component",
+    )
+    w4_frequency: float = Field(
+        default=0.10,
+        ge=0.0,
+        le=1.0,
+        description="Weight for access frequency component",
+    )
+
+    # Recency decay
+    recency_decay_lambda: float = Field(
+        default=0.05,
+        gt=0.0,
+        description="Exponential decay rate λ for recency: exp(-λ·days). Larger = faster decay.",
+    )
+
+    # Feedback learning rate
+    alpha: float = Field(
+        default=0.1,
+        gt=0.0,
+        le=1.0,
+        description="Learning rate for importance_score updates: importance += alpha * signal",
+    )
+
+    # Frequency normalization cap
+    max_access_frequency: int = Field(
+        default=100,
+        gt=0,
+        description="Cap for access_frequency normalization (freq/max_freq → [0,1])",
+    )
+
+    # Minimum importance score (never decay below this)
+    min_importance_score: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description="Floor for importance_score after negative feedback",
+    )
+
+    # Maximum importance score
+    max_importance_score: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Ceiling for importance_score after positive feedback",
+    )
+
+    # Whether to enable adaptive scoring (can be toggled off for A/B testing)
+    enabled: bool = Field(
+        default=True,
+        description="If False, falls back to raw cosine similarity ranking",
+    )
+
+
+class RetrievalDepthConfig(BaseSettings):
+    """
+    Dynamic top-k retrieval depth settings per intent type.
+
+    Depth also scales with query complexity. The final top_k is:
+        base_k + round(complexity_score * complexity_boost)
+    """
+
+    model_config = SettingsConfigDict(env_prefix="DEPTH_", extra="ignore")
+
+    # Base top-k per intent type (environment variables use DEPTH_ prefix + intent name)
+    simple_k: int = Field(default=3, description="Top-K for simple_reasoning/creative")
+    factual_k: int = Field(default=8, description="Top-K for factual_recall")
+    conversation_k: int = Field(default=5, description="Top-K for conversation_continuation")
+    project_k: int = Field(default=12, description="Top-K for project_continuation/document_qa")
+    research_k: int = Field(default=20, description="Top-K for unknown/research queries")
+
+    # MMR final-k fractions (mmr_k = ceil(top_k * mmr_fraction))
+    mmr_fraction: float = Field(
+        default=0.6,
+        gt=0.0,
+        le=1.0,
+        description="Fraction of top_k to keep after MMR",
+    )
+
+    # Complexity scaling
+    complexity_boost: int = Field(
+        default=5,
+        ge=0,
+        description="Extra candidates added at max complexity (complexity_score=1.0)",
+    )
+
+
+class ConsolidationConfig(BaseSettings):
+    """
+    Configuration for the Memory Consolidation Engine.
+
+    Controls promotion, expiry, deduplication, and scheduling.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="CONSOLIDATION_", extra="ignore")
+
+    # Promotion: STM → LTM
+    promotion_access_threshold: int = Field(
+        default=3,
+        gt=0,
+        description="Min access_frequency for STM→LTM promotion",
+    )
+    promotion_importance_threshold: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        description="Min importance_score for forced LTM promotion",
+    )
+
+    # Expiry: LTM deletion
+    expiry_importance_threshold: float = Field(
+        default=0.1,
+        ge=0.0,
+        le=1.0,
+        description="LTM entries below this importance are candidates for expiry",
+    )
+    expiry_days_threshold: int = Field(
+        default=30,
+        gt=0,
+        description="Days since last_accessed before low-importance entry expires",
+    )
+
+    # Deduplication: merge similar memories
+    dedup_similarity_threshold: float = Field(
+        default=0.92,
+        ge=0.0,
+        le=1.0,
+        description="Cosine similarity above which two LTM entries are merged",
+    )
+
+    # Scheduling: how often to consolidate
+    consolidation_turn_interval: int = Field(
+        default=10,
+        gt=0,
+        description="Trigger consolidation every N conversation turns",
+    )
+
+    # Importance boost on retrieval
+    retrieval_importance_boost: float = Field(
+        default=0.02,
+        ge=0.0,
+        le=1.0,
+        description="importance_score bump applied on each successful retrieval",
+    )
+
+    # Whether consolidation is enabled
+    enabled: bool = Field(default=True, description="Enable/disable consolidation engine")
+
+
+# ---------------------------------------------------------------------------
 # Root Settings
 # ---------------------------------------------------------------------------
 
@@ -188,8 +377,8 @@ class Settings(BaseSettings):
     )
 
     # Application
-    app_name: str = Field(default="LocalMemoryAI", description="Application name")
-    app_version: str = Field(default="1.0.0")
+    app_name: str = Field(default="ARGMT", description="Application name")
+    app_version: str = Field(default="2.0.0")
     debug: bool = Field(default=False)
     data_dir: Path = Field(default=Path("./data"))
 
@@ -204,6 +393,11 @@ class Settings(BaseSettings):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     context_builder: ContextBuilderConfig = Field(default_factory=ContextBuilderConfig)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
+
+    # ARGMT sub-configs
+    argmt: ARGMTConfig = Field(default_factory=ARGMTConfig)
+    retrieval_depth: RetrievalDepthConfig = Field(default_factory=RetrievalDepthConfig)
+    consolidation: ConsolidationConfig = Field(default_factory=ConsolidationConfig)
 
     def ensure_dirs(self) -> None:
         """Create required data directories."""

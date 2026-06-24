@@ -110,6 +110,10 @@ class ShortTermMemory:
     def get_all_sessions(self) -> List[str]:
         return list(self._sessions.keys())
 
+    def get_all_messages(self, session_id: str) -> List[ChatMessage]:
+        """Return all messages for a session. Used by ConsolidationEngine."""
+        return self.get_history(session_id)
+
     def session_turn_count(self, session_id: str) -> int:
         return len(self._sessions.get(session_id, []))
 

@@ -1,10 +1,14 @@
 """
-Retriever — orchestrates the full retrieval pipeline:
-  1. Fetch from short-term memory (if routed)
-  2. Fetch from long-term memory / ChromaDB (if routed)
-  3. Apply similarity score threshold
-  4. MMR re-ranking for diversity
-  5. Return RetrievalResult with diagnostics
+Retriever — orchestrates the full ARGMT retrieval pipeline:
+
+  1. Compute dynamic retrieval depth (DynamicDepthController).
+  2. Fetch from short-term memory (if routed).
+  3. Fetch from long-term memory / ChromaDB (if routed), using dynamic top_k.
+  4. Apply similarity score threshold.
+  5. Run Adaptive Relevance Scorer (ARGMT core novelty).
+  6. Boost retrieved LTM chunks via ConsolidationEngine.
+  7. MMR re-ranking with depth-aware mmr_k.
+  8. Return RetrievalResult with full ARGMT diagnostics and score breakdowns.
 """
 
 from __future__ import annotations
@@ -13,6 +17,7 @@ import time
 from typing import List, Optional
 
 from memory_system.config.models import (
+    AdaptiveScore,
     ChatMessage,
     MemorySource,
     MemoryType,
@@ -25,14 +30,22 @@ from memory_system.config.settings import get_settings
 from memory_system.memory.long_term import LongTermMemory
 from memory_system.memory.short_term import ShortTermMemory
 from memory_system.memory_router.router import RoutingDecision
+from memory_system.retrieval.embeddings import get_embedding_model
 from memory_system.retrieval.reranker import MMRReranker
+from memory_system.scoring.adaptive_scorer import AdaptiveRelevanceScorer
+from memory_system.scoring.depth_controller import DynamicDepthController
 
 logger = get_logger(__name__)
 
 
 class Retriever:
     """
-    Unified retrieval orchestrator.
+    ARGMT Unified retrieval orchestrator.
+
+    Extends the base retriever with:
+    - Dynamic retrieval depth (DynamicDepthController)
+    - Adaptive Relevance Scoring (AdaptiveRelevanceScorer)
+    - ConsolidationEngine retrieval boost (injected optionally)
 
     Usage::
 
@@ -45,11 +58,15 @@ class Retriever:
         short_term_memory: ShortTermMemory,
         long_term_memory: LongTermMemory,
         reranker: MMRReranker,
+        consolidation_engine=None,
     ) -> None:
         self._stm = short_term_memory
         self._ltm = long_term_memory
         self._reranker = reranker
+        self._consolidation = consolidation_engine  # Optional: injected by ARGMTPipeline
         self._cfg = get_settings().retrieval
+        self._scorer = AdaptiveRelevanceScorer()
+        self._depth_controller = DynamicDepthController()
 
     def retrieve(
         self,
@@ -59,7 +76,7 @@ class Retriever:
         memory_type_filter: Optional[MemoryType] = None,
     ) -> RetrievalResult:
         """
-        Execute the full retrieval pipeline and return structured results.
+        Execute the full ARGMT retrieval pipeline and return structured results.
         """
         start = time.perf_counter()
 
@@ -73,6 +90,17 @@ class Retriever:
             )
 
         query = processed_query.rewritten_query
+
+        # ------------------------------------------------------------------
+        # 0. Dynamic Retrieval Depth
+        # ------------------------------------------------------------------
+        depth = self._depth_controller.get_depth(processed_query)
+        logger.debug(f"[Retriever] {depth.rationale}")
+
+        # Pre-compute query embedding once (shared across all stages)
+        embed_model = get_embedding_model()
+        query_emb = embed_model.embed_query(query)
+
         all_chunks: List[RetrievedChunk] = []
         sources_used: List[MemorySource] = []
 
@@ -86,14 +114,15 @@ class Retriever:
                 sources_used.append(MemorySource.SHORT_TERM)
 
         # ------------------------------------------------------------------
-        # 2. Long-term memory (ChromaDB)
+        # 2. Long-term memory (ChromaDB) — with dynamic top_k
         # ------------------------------------------------------------------
         if routing.use_long_term:
             ltm_chunks = self._retrieve_from_ltm(
                 query,
-                top_k=self._cfg.top_k,
+                top_k=depth.top_k,           # ARGMT: dynamic depth
                 memory_type=memory_type_filter,
                 threshold=self._cfg.similarity_threshold,
+                query_emb=query_emb,
             )
             all_chunks.extend(ltm_chunks)
             if ltm_chunks:
@@ -112,10 +141,37 @@ class Retriever:
         after_threshold = len(all_chunks)
 
         # ------------------------------------------------------------------
-        # 4. MMR re-ranking
+        # 4. ARGMT: Adaptive Relevance Scoring
         # ------------------------------------------------------------------
-        reranked = self._reranker.rerank(query, all_chunks, k=self._cfg.mmr_k)
+        scored_chunks = self._scorer.score_all(query_emb, all_chunks)
+        adaptive_scores: List[AdaptiveScore] = self._scorer.build_score_list(scored_chunks)
+
+        # ------------------------------------------------------------------
+        # 5. Boost retrieved LTM chunks (if consolidation engine is available)
+        # ------------------------------------------------------------------
+        if self._consolidation is not None:
+            ltm_ids = [
+                ch.id for ch in scored_chunks
+                if ch.memory_source == MemorySource.LONG_TERM
+            ]
+            if ltm_ids:
+                self._consolidation.boost_retrieved(ltm_ids)
+
+        # ------------------------------------------------------------------
+        # 6. MMR re-ranking — using depth-aware mmr_k
+        # ------------------------------------------------------------------
+        reranked = self._reranker.rerank(
+            query,
+            scored_chunks,
+            k=depth.mmr_k,            # ARGMT: dynamic mmr_k
+            query_emb=query_emb,
+        )
         after_mmr = len(reranked)
+
+        # Strip internal _embedding metadata to prevent numpy serialization errors
+        for chunk in reranked:
+            if "_embedding" in chunk.metadata:
+                del chunk.metadata["_embedding"]
 
         latency_ms = (time.perf_counter() - start) * 1000
 
@@ -126,7 +182,7 @@ class Retriever:
             candidates=total_candidates,
             returned=after_mmr,
             latency_ms=latency_ms,
-            scores=[c.score for c in reranked],
+            scores=[c.final_score or c.score for c in reranked],
         )
         event.log(logger)
 
@@ -138,12 +194,17 @@ class Retriever:
             total_candidates=total_candidates,
             after_threshold=after_threshold,
             after_mmr=after_mmr,
+            retrieval_depth=depth,
+            adaptive_scores=adaptive_scores,
             diagnostics={
                 "routing": routing.reasoning,
                 "threshold": self._cfg.similarity_threshold,
                 "mmr_lambda": self._cfg.mmr_lambda,
-                "top_k_fetched": self._cfg.top_k,
-                "mmr_k": self._cfg.mmr_k,
+                "top_k_fetched": depth.top_k,
+                "mmr_k": depth.mmr_k,
+                "depth_rationale": depth.rationale,
+                "query_complexity": depth.complexity_score,
+                "adaptive_scoring_enabled": self._scorer._enabled,
             },
         )
 
@@ -167,6 +228,9 @@ class Retriever:
                     metadata={
                         "role": msg.role.value,
                         "timestamp": msg.timestamp.isoformat(),
+                        "created_at": msg.timestamp.isoformat(),
+                        "importance_score": "0.8",   # STM messages are inherently important
+                        "access_frequency": "1",
                         **msg.metadata,
                     },
                 )
@@ -179,14 +243,16 @@ class Retriever:
         top_k: int,
         memory_type: Optional[MemoryType],
         threshold: float,
+        query_emb: Optional[List[float]] = None,
     ) -> List[RetrievedChunk]:
-        """Retrieve from ChromaDB with optional type filter."""
+        """Retrieve from ChromaDB with optional type filter and dynamic top_k."""
         try:
             return self._ltm.search(
                 query=query,
                 top_k=top_k,
                 memory_type=memory_type,
                 similarity_threshold=threshold,
+                query_emb=query_emb,
             )
         except Exception as exc:
             logger.error(f"[Retriever] LTM search failed: {exc}")

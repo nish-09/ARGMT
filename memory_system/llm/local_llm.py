@@ -43,6 +43,17 @@ class BaseLLM(ABC):
         prompt = self._build_prompt(context, user_query)
         return self.generate(prompt)
 
+    def generate_stream_from_context(
+        self, context: BuiltContext, user_query: str
+    ):
+        """Build prompt and call generate_stream()."""
+        prompt = self._build_prompt(context, user_query)
+        return self.generate_stream(prompt)
+
+    def generate_stream(self, prompt: str):
+        """Stream generation (yields tokens)."""
+        raise NotImplementedError("Streaming not supported by this backend.")
+
     def _build_prompt(self, context: BuiltContext, user_query: str) -> str:
         """
         Assemble prompt using chat-template format.
@@ -120,6 +131,30 @@ class OllamaLLM(BaseLLM):
             completion_tokens=completion_tokens,
             latency_ms=round(latency_ms, 2),
         )
+
+    def generate_stream(self, prompt: str):
+        payload = {
+            "model": self._model,
+            "prompt": prompt,
+            "stream": True,
+            "options": {
+                "temperature": self._cfg.temperature,
+                "top_p": self._cfg.top_p,
+                "num_predict": self._cfg.max_new_tokens,
+            },
+        }
+
+        try:
+            import json
+            with self._client.stream("POST", "/api/generate", json=payload) as r:
+                r.raise_for_status()
+                for line in r.iter_lines():
+                    if line:
+                        data = json.loads(line)
+                        yield data.get("response", "")
+        except Exception as exc:
+            logger.error(f"[OllamaLLM] Stream generation failed: {exc}")
+            yield f"[Error: {exc}]"
 
 
 # ---------------------------------------------------------------------------

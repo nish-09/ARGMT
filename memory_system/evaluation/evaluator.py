@@ -100,11 +100,6 @@ def run_evaluation(strategy: ChunkingStrategy, use_mmr: bool) -> dict:
         source="eval_doc.txt",
     )
 
-    # Allow time for index sync (Chroma persistent client is immediate but good practice)
-    time_sleep = 0.5
-    import time
-    time.sleep(time_sleep)
-
     hits_at_1 = 0
     hits_at_3 = 0
     reciprocal_ranks = []

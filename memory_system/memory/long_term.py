@@ -140,6 +140,7 @@ class LongTermMemory:
         memory_type: Optional[MemoryType] = None,
         where: Optional[Dict[str, Any]] = None,
         similarity_threshold: float = 0.0,
+        query_emb: Optional[List[float]] = None,
     ) -> List[RetrievedChunk]:
         """
         Top-K cosine similarity search.
@@ -150,8 +151,10 @@ class LongTermMemory:
             memory_type: Filter by memory type.
             where: Raw ChromaDB where filter (overrides memory_type).
             similarity_threshold: Minimum score to include (0–1).
+            query_emb: Optional pre-computed query embedding.
         """
-        query_emb = self._embed([query])[0]
+        if query_emb is None:
+            query_emb = self._embed([query])[0]
 
         chroma_where = where
         if chroma_where is None and memory_type is not None:
@@ -160,7 +163,7 @@ class LongTermMemory:
         kwargs: Dict[str, Any] = {
             "query_embeddings": [query_emb],
             "n_results": min(top_k, max(1, self._collection.count())),
-            "include": ["documents", "metadatas", "distances"],
+            "include": ["documents", "metadatas", "distances", "embeddings"],
         }
         if chroma_where:
             kwargs["where"] = chroma_where
@@ -171,11 +174,12 @@ class LongTermMemory:
         if not results["ids"] or not results["ids"][0]:
             return chunks
 
-        for doc_id, content, meta, distance in zip(
+        for doc_id, content, meta, distance, emb in zip(
             results["ids"][0],
             results["documents"][0],
             results["metadatas"][0],
             results["distances"][0],
+            results["embeddings"][0],
         ):
             # ChromaDB returns cosine distance (0=identical, 2=opposite)
             # Convert to similarity score [0, 1]
@@ -190,6 +194,9 @@ class LongTermMemory:
                 except ValueError:
                     pass
 
+            chunk_meta = dict(meta)
+            chunk_meta["_embedding"] = emb
+
             chunks.append(
                 RetrievedChunk(
                     id=doc_id,
@@ -197,7 +204,7 @@ class LongTermMemory:
                     score=round(score, 4),
                     memory_source=MemorySource.LONG_TERM,
                     memory_type=mt,
-                    metadata=dict(meta),
+                    metadata=chunk_meta,
                 )
             )
 
@@ -233,17 +240,74 @@ class LongTermMemory:
 
     def stats_by_type(self) -> Dict[str, int]:
         """Return count of documents per memory_type."""
-        counts: Dict[str, int] = {}
-        for mt in MemoryType:
-            try:
-                result = self._collection.get(
-                    where={"memory_type": mt.value},
-                    include=[],
-                )
-                counts[mt.value] = len(result["ids"])
-            except Exception:
-                counts[mt.value] = 0
+        counts: Dict[str, int] = {mt.value: 0 for mt in MemoryType}
+        try:
+            result = self._collection.get(include=["metadatas"])
+            for meta in result.get("metadatas", []):
+                if meta:
+                    mt_val = meta.get("memory_type", "unknown")
+                    if mt_val in counts:
+                        counts[mt_val] += 1
+        except Exception as e:
+            logger.warning(f"[LTM] Failed to fetch stats: {e}")
         return counts
+
+    def argmt_stats(self) -> Dict[str, Any]:
+        """
+        Return ARGMT-specific aggregate statistics from ChromaDB metadata.
+
+        Returns:
+            avg_importance_score   : Mean importance_score across all documents.
+            avg_access_frequency   : Mean access_frequency across all documents.
+            high_importance_count  : Documents with importance_score >= 0.7.
+            low_importance_count   : Documents with importance_score < 0.3.
+        """
+        stats: Dict[str, Any] = {
+            "avg_importance_score": 0.0,
+            "avg_access_frequency": 0.0,
+            "high_importance_count": 0,
+            "low_importance_count": 0,
+        }
+        try:
+            result = self._collection.get(include=["metadatas"])
+            metadatas = result.get("metadatas") or []
+            if not metadatas:
+                return stats
+
+            importances = []
+            frequencies = []
+
+            for meta in metadatas:
+                if not meta:
+                    continue
+                try:
+                    imp = float(meta.get("importance_score", "0.5"))
+                    importances.append(imp)
+                    if imp >= 0.7:
+                        stats["high_importance_count"] += 1
+                    elif imp < 0.3:
+                        stats["low_importance_count"] += 1
+                except (ValueError, TypeError):
+                    pass
+                try:
+                    freq = int(float(meta.get("access_frequency", "0")))
+                    frequencies.append(freq)
+                except (ValueError, TypeError):
+                    pass
+
+            if importances:
+                stats["avg_importance_score"] = round(
+                    sum(importances) / len(importances), 4
+                )
+            if frequencies:
+                stats["avg_access_frequency"] = round(
+                    sum(frequencies) / len(frequencies), 2
+                )
+
+        except Exception as e:
+            logger.warning(f"[LTM] Failed to fetch ARGMT stats: {e}")
+
+        return stats
 
     def collection_name(self) -> str:
         return self._collection.name

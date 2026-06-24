@@ -1,0 +1,69 @@
+graph TD
+
+%% Styling %%
+classDef input fill:#e0f7fa,stroke:#006064,stroke-width:2px,color:#000
+classDef module fill:#e8f5e9,stroke:#2e7d32,stroke-width:2px,color:#000
+classDef memory fill:#fff3e0,stroke:#e65100,stroke-width:2px,color:#000
+classDef llm fill:#f3e5f5,stroke:#4a148c,stroke-width:2px,color:#000
+classDef output fill:#fbe9e7,stroke:#bf360c,stroke-width:2px,color:#000
+classDef feedback fill:#e8eaf6,stroke:#1a237e,stroke-width:2px,color:#000
+
+%% Nodes %%
+UserQuery(["User Query"]):::input
+FinalAnswer(["Final Answer"]):::output
+
+subgraph Query Processing Pipeline
+    QP["Query Processor"]:::module
+    MR["Memory Router"]:::module
+end
+
+subgraph Retrieval Pipeline
+    RET["Retriever (BM25 + Semantic)"]:::module
+    DC["Dynamic Depth Controller"]:::module
+    AS["Adaptive Relevance Scorer"]:::module
+    RER["MMR Re-ranker"]:::module
+    CB["Context Builder"]:::module
+end
+
+subgraph Memory Stores
+    STM[("Short-Term Memory<br/>(ChromaDB Session)")]:::memory
+    LTM[("Long-Term Memory<br/>(ChromaDB Persistent)")]:::memory
+end
+
+subgraph Generation
+    LLM["Local LLM<br/>(Ollama/llama.cpp)"]:::llm
+end
+
+subgraph Feedback & Consolidation
+    FA["Feedback Analyzer"]:::feedback
+    MU["Memory Updater"]:::feedback
+    CE["Consolidation Engine"]:::feedback
+end
+
+%% Edges %%
+UserQuery --> QP
+QP --> MR
+MR -- "skip_retrieval=False" --> DC
+MR -- "skip_retrieval=True" --> CB
+
+DC -->|top_k, mmr_k| RET
+RET -.->|query| LTM
+RET -.->|query| STM
+LTM -.->|candidates| RET
+STM -.->|candidates| RET
+RET -->|raw_candidates| AS
+AS -->|scored_candidates| RER
+RER -->|k_reranked| CB
+CB -->|context_prompt| LLM
+LLM --> FinalAnswer
+
+%% Post-generation Edges %%
+FinalAnswer -.-> FA
+UserQuery -.-> FA
+RER -.->|retrieved_chunks| FA
+FA -->|signals| MU
+MU -->|update importance| LTM
+
+FA -.->|trigger| CE
+CE -->|dedup, expire, boost| LTM
+STM -.->|promote important| LTM

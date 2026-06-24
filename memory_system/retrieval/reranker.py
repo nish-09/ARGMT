@@ -116,6 +116,7 @@ class MMRReranker:
         candidates: List[RetrievedChunk],
         k: Optional[int] = None,
         lambda_: Optional[float] = None,
+        query_emb: Optional[List[float]] = None,
     ) -> List[RetrievedChunk]:
         """Re-rank candidates using MMR."""
         if not candidates:
@@ -128,12 +129,25 @@ class MMRReranker:
             f"[MMR] Reranking {len(candidates)} candidates → top {k} | λ={lambda_}"
         )
 
-        # Embed query and all candidates
-        all_texts = [query] + [c.content for c in candidates]
-        all_embs = self._embed(all_texts)
+        if query_emb is None:
+            query_emb = self._embed([query])[0]
 
-        query_emb = all_embs[0]
-        candidate_embs = all_embs[1:]
+        candidate_embs = []
+        texts_to_embed = []
+        indices_to_embed = []
+
+        for i, c in enumerate(candidates):
+            if "_embedding" in c.metadata:
+                candidate_embs.append(c.metadata["_embedding"])
+            else:
+                candidate_embs.append(None)
+                texts_to_embed.append(c.content)
+                indices_to_embed.append(i)
+
+        if texts_to_embed:
+            new_embs = self._embed(texts_to_embed)
+            for i, emb in zip(indices_to_embed, new_embs):
+                candidate_embs[i] = emb
 
         reranked = mmr_rerank(query_emb, candidates, candidate_embs, k, lambda_)
 

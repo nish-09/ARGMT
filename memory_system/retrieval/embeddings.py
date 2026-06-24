@@ -18,6 +18,7 @@ Features
 from __future__ import annotations
 
 import time
+from functools import lru_cache
 from typing import List, Optional
 
 import numpy as np
@@ -115,6 +116,10 @@ class EmbeddingModel:
 
     def embed_query(self, query: str) -> List[float]:
         """Embed a single query string (applies query prefix if applicable)."""
+        return self._embed_query_cached(query)
+
+    @lru_cache(maxsize=256)
+    def _embed_query_cached(self, query: str) -> List[float]:
         return self.embed([query], is_query=True)[0]
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
