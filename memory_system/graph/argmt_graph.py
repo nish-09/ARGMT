@@ -123,7 +123,13 @@ class _Components:
         self.ltm = LongTermMemory(embedding_fn=self.embed)
         self.reranker = MMRReranker(embed_fn=self.embed)
         self.retriever = Retriever(self.stm, self.ltm, self.reranker)
-        self.router = MemoryRouter()
+        router_cfg = self._settings.router
+        self.router = MemoryRouter(
+            mode=router_cfg.mode,
+            config_path=router_cfg.config_path,
+            threshold=router_cfg.threshold,
+            embed_fn=self.embed.embed_query,
+        )
         self.processor = QueryProcessor()
         self.context_builder = ContextBuilder(embed_fn=self.embed)
         self.llm = LLMFactory.create()

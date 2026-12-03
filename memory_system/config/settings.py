@@ -269,6 +269,25 @@ class ARGMTConfig(BaseSettings):
     )
 
 
+class RouterConfig(BaseSettings):
+    """Configuration for the MemoryRouter."""
+
+    model_config = SettingsConfigDict(env_prefix="ROUTER_", extra="ignore")
+
+    mode: str = Field(
+        default="rule",
+        description="Routing mode: rule | adaptive | always | never",
+    )
+    config_path: str = Field(
+        default="configs/router_default.json",
+        description="Path to trained AdaptiveLogisticRouter JSON weights",
+    )
+    threshold: Optional[float] = Field(
+        default=None,
+        description="Optional override for p_retrieve threshold tau_skip",
+    )
+
+
 class RetrievalDepthConfig(BaseSettings):
     """
     Dynamic top-k retrieval depth settings per intent type.
@@ -398,6 +417,7 @@ class Settings(BaseSettings):
     argmt: ARGMTConfig = Field(default_factory=ARGMTConfig)
     retrieval_depth: RetrievalDepthConfig = Field(default_factory=RetrievalDepthConfig)
     consolidation: ConsolidationConfig = Field(default_factory=ConsolidationConfig)
+    router: RouterConfig = Field(default_factory=RouterConfig)
 
     def ensure_dirs(self) -> None:
         """Create required data directories."""

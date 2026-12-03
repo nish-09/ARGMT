@@ -109,7 +109,13 @@ class MemoryPipeline:
             consolidation_engine=self._consolidation,
         )
 
-        self._router = MemoryRouter()
+        router_cfg = self._settings.router
+        self._router = MemoryRouter(
+            mode=router_cfg.mode,
+            config_path=router_cfg.config_path,
+            threshold=router_cfg.threshold,
+            embed_fn=self._embed.embed_query,
+        )
         self._processor = QueryProcessor()
         self._context_builder = ContextBuilder(embed_fn=self._embed)
         self._llm = llm or LLMFactory.create()
