@@ -148,21 +148,30 @@ class ContextBuilder:
     def _deduplicate(
         self, chunks: List[RetrievedChunk]
     ) -> Tuple[List[RetrievedChunk], int]:
-        """Remove near-duplicate chunks using cosine similarity."""
+        """Remove near-duplicate chunks using cosine similarity (reuses cached embeddings)."""
         if len(chunks) <= 1:
             return chunks, 0
 
-        # Embed all chunks
-        try:
-            embs = self._embed([c.content for c in chunks])
-        except Exception:
-            return chunks, 0
+        embs: List[Optional[List[float]]] = [
+            c.metadata.get("_embedding") if c.metadata else None for c in chunks
+        ]
+        missing_indices = [i for i, e in enumerate(embs) if e is None]
+        if missing_indices:
+            try:
+                computed = self._embed([chunks[i].content for i in missing_indices])
+                for idx, emb in zip(missing_indices, computed):
+                    embs[idx] = emb
+            except Exception:
+                return chunks, 0
 
         kept: List[RetrievedChunk] = []
         kept_embs: List[List[float]] = []
         removed = 0
 
         for chunk, emb in zip(chunks, embs):
+            if emb is None:
+                kept.append(chunk)
+                continue
             is_duplicate = False
             for kept_emb in kept_embs:
                 if _cosine_sim(emb, kept_emb) >= self._dedup_threshold:

@@ -36,8 +36,9 @@ from memory_system.config.models import (
     MessageRole,
     ProcessedQuery,
     RetrievalResult,
+    StageLatencyBreakdown,
 )
-from memory_system.config.observability import estimate_tokens, get_logger
+from memory_system.config.observability import estimate_tokens, get_logger, sync_perf_counter
 from memory_system.config.settings import get_settings
 from memory_system.consolidation.engine import ConsolidationEngine
 from memory_system.context.builder import ContextBuilder
@@ -108,7 +109,13 @@ class MemoryPipeline:
             consolidation_engine=self._consolidation,
         )
 
-        self._router = MemoryRouter()
+        router_cfg = self._settings.router
+        self._router = MemoryRouter(
+            mode=router_cfg.mode,
+            config_path=router_cfg.config_path,
+            threshold=router_cfg.threshold,
+            embed_fn=self._embed.embed_query,
+        )
         self._processor = QueryProcessor()
         self._context_builder = ContextBuilder(embed_fn=self._embed)
         self._llm = llm or LLMFactory.create()
@@ -131,41 +138,55 @@ class MemoryPipeline:
         - ``response.retrieval_result.adaptive_scores`` — score breakdowns
         - ``response.retrieval_result.retrieval_depth`` — dynamic depth decision
         - ``response.consolidation_triggered`` — whether consolidation ran
+        - ``response.stage_latencies`` — per-stage latency breakdown in ms
         """
-        pipeline_start = time.perf_counter()
+        pipeline_start = sync_perf_counter()
 
         # 1. Process query
+        t0 = sync_perf_counter()
         processed: ProcessedQuery = self._processor.process(message)
+        query_understanding_ms = (sync_perf_counter() - t0) * 1000
 
         # 2. Route to memory sources
+        t0 = sync_perf_counter()
         routing = self._router.route(processed)
+        routing_ms = (sync_perf_counter() - t0) * 1000
 
-        # 3. Retrieve with ARGMT scoring + dynamic depth
+        # 3. Retrieve with ARGMT scoring + dynamic depth (retain _embedding for ContextBuilder)
         retrieval: RetrievalResult = self._retriever.retrieve(
             processed_query=processed,
             routing=routing,
             session_id=session_id,
+            strip_embeddings=False,
         )
 
-        # 4. Build context
+        # 4. Build context (reuses _embedding in _deduplicate, then strip)
+        t0 = sync_perf_counter()
         history = self._stm.get_history(session_id)
         context = self._context_builder.build(
             retrieval_result=retrieval,
             chat_history=history,
             system_prompt=self._settings.llm.system_prompt,
         )
+        for chunk in retrieval.chunks:
+            if chunk.metadata:
+                chunk.metadata.pop("_embedding", None)
+        context_build_ms = (sync_perf_counter() - t0) * 1000
 
         # 5. Generate response
+        t0 = sync_perf_counter()
         llm_response: LLMResponse = self._llm.generate_from_context(
             context=context,
             user_query=message,
         )
+        generation_ms = (sync_perf_counter() - t0) * 1000
 
         # 6. Store exchange in short-term memory
         self._stm.add_message(session_id, MessageRole.USER, message)
         self._stm.add_message(session_id, MessageRole.ASSISTANT, llm_response.answer)
 
         # 7. ARGMT: Implicit feedback detection + importance update
+        t0 = sync_perf_counter()
         signals = self._feedback_analyzer.analyze(
             user_query=message,
             answer=llm_response.answer,
@@ -174,16 +195,35 @@ class MemoryPipeline:
         )
         if signals:
             self._memory_updater.apply_batch(signals)
+        feedback_ms = (sync_perf_counter() - t0) * 1000
 
         # 8. ARGMT: Consolidation (runs only if interval reached)
+        t0 = sync_perf_counter()
         turn_count = self._stm.session_turn_count(session_id)
         consolidation_result = self._consolidation.maybe_consolidate(
             session_id=session_id,
             current_turn_count=turn_count,
         )
         consolidation_triggered = consolidation_result is not None
+        consolidation_ms = (sync_perf_counter() - t0) * 1000
 
-        total_latency_ms = (time.perf_counter() - pipeline_start) * 1000
+        total_latency_ms = (sync_perf_counter() - pipeline_start) * 1000
+
+        ret_stages = retrieval.stage_latencies or {}
+        fetch_ms = ret_stages.get("fetch_ms", retrieval.latency_ms)
+        scoring_rerank_ms = ret_stages.get("scoring_ms", 0.0) + ret_stages.get("mmr_ms", 0.0)
+        stage_latencies = StageLatencyBreakdown(
+            query_understanding_ms=round(query_understanding_ms, 2),
+            routing_ms=round(routing_ms, 2),
+            retrieval_ms=round(fetch_ms, 2),
+            scoring_rerank_ms=round(scoring_rerank_ms, 2),
+            context_build_ms=round(context_build_ms, 2),
+            attention_bias_ms=0.0,
+            generation_ms=round(generation_ms, 2),
+            feedback_ms=round(feedback_ms, 2),
+            consolidation_ms=round(consolidation_ms, 2),
+            total_ms=round(total_latency_ms, 2),
+        )
 
         logger.info(
             f"[Pipeline] chat done | session='{session_id}' "
@@ -199,6 +239,7 @@ class MemoryPipeline:
             retrieval_result=retrieval,
             llm_response=llm_response,
             total_latency_ms=round(total_latency_ms, 2),
+            stage_latencies=stage_latencies,
             consolidation_triggered=consolidation_triggered,
         )
 

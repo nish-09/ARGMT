@@ -66,7 +66,13 @@ class EmbeddingModel:
     ) -> None:
         cfg = get_settings().embedding
         self._model_name = model_name or cfg.model_name.value
-        self._device = device or cfg.device
+        raw_device = device or cfg.device
+        if raw_device == "auto":
+            import torch
+
+            self._device = "cuda" if torch.cuda.is_available() else "cpu"
+        else:
+            self._device = raw_device
         self._normalize = normalize if normalize is not None else cfg.normalize_embeddings
         self._batch_size = cfg.batch_size
         self._cache_dir = cache_dir or cfg.cache_dir
@@ -86,7 +92,7 @@ class EmbeddingModel:
         elapsed = (time.perf_counter() - t0) * 1000
         logger.info(
             f"[Embedding] Model loaded in {elapsed:.0f}ms | "
-            f"dim={self._model.get_sentence_embedding_dimension()}"
+            f"dim={self.dimension}"
         )
 
     # ------------------------------------------------------------------
@@ -132,6 +138,8 @@ class EmbeddingModel:
 
     @property
     def dimension(self) -> int:
+        if hasattr(self._model, "get_embedding_dimension"):
+            return self._model.get_embedding_dimension()
         return self._model.get_sentence_embedding_dimension()
 
     @property

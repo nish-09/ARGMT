@@ -62,6 +62,7 @@ class ARGMTState(TypedDict, total=False):
 
     # Stage 1: Query Processor
     processed_query: Any  # ProcessedQuery
+    query_embedding: List[float]
 
     # Stage 2: Memory Router
     routing_decision: Any  # RoutingDecision

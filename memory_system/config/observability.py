@@ -63,6 +63,18 @@ def get_logger(name: str) -> logging.Logger:
 # ---------------------------------------------------------------------------
 
 
+def sync_perf_counter() -> float:
+    """Return perf_counter() after CUDA sync when GPU is active, for accurate stage timing."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+    except Exception:
+        pass
+    return time.perf_counter()
+
+
 @contextmanager
 def track_latency(label: str, logger: Optional[logging.Logger] = None) -> Generator[Dict[str, float], None, None]:
     """

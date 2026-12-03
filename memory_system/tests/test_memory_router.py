@@ -68,3 +68,54 @@ class TestMemoryRouter:
             make_query(IntentType.FACTUAL_RECALL, requires_memory=False)
         )
         assert decision.skip_retrieval is True
+
+
+class TestAdaptiveLogisticRouter:
+    def test_save_load_and_threshold_routing(self, tmp_path):
+        import numpy as np
+        from memory_system.memory_router.learned_router import (
+            AdaptiveLogisticRouter,
+            STRUCTURAL_FEATURE_NAMES,
+        )
+
+        dim = len(STRUCTURAL_FEATURE_NAMES)
+        weights = np.zeros(dim, dtype=np.float32)
+        weights[3] = 3.0  # has_wh_word
+        router_model = AdaptiveLogisticRouter(
+            weights=weights,
+            bias=-1.0,
+            scaler_mean=np.zeros(dim, dtype=np.float32),
+            scaler_scale=np.ones(dim, dtype=np.float32),
+            threshold=0.5,
+            use_embeddings=False,
+            metadata={"label_model": "test"},
+        )
+        cfg_path = tmp_path / "router.json"
+        router_model.save(cfg_path)
+
+        router = MemoryRouter(mode="adaptive", config_path=cfg_path)
+        wh_q = ProcessedQuery(
+            original_query="Who founded Apple?",
+            rewritten_query="Who founded Apple?",
+            intent=IntentType.FACTUAL_RECALL,
+            entities=["Apple"],
+            requires_memory=True,
+        )
+        no_wh_q = ProcessedQuery(
+            original_query="ok thanks",
+            rewritten_query="ok thanks",
+            intent=IntentType.SIMPLE_REASONING,
+            entities=[],
+            requires_memory=False,
+        )
+        d_ret = router.route(wh_q)
+        d_skip = router.route(no_wh_q)
+        assert d_ret.skip_retrieval is False
+        assert d_ret.p_retrieve > 0.5
+        assert d_skip.skip_retrieval is True
+        assert d_skip.p_retrieve <= 0.5
+
+    def test_always_and_never_modes(self):
+        q = make_query(IntentType.FACTUAL_RECALL)
+        assert MemoryRouter(mode="always").route(q).skip_retrieval is False
+        assert MemoryRouter(mode="never").route(q).skip_retrieval is True

@@ -199,6 +199,21 @@ def recall_at_k(
     return round(hits / len(relevant_set), 4)
 
 
+def retrieval_f1_at_k(
+    retrieved_ids: List[str],
+    relevant_ids: List[str],
+    k: int,
+) -> float:
+    """
+    Compute Retrieval F1@K = 2 * P@K * R@K / (P@K + R@K) for a single query.
+    """
+    p = precision_at_k(retrieved_ids, relevant_ids, k)
+    r = recall_at_k(retrieved_ids, relevant_ids, k)
+    if p + r == 0.0:
+        return 0.0
+    return round((2.0 * p * r) / (p + r), 4)
+
+
 def hit_rate_at_k(
     retrieved_ids: List[str],
     relevant_ids: List[str],
@@ -359,13 +374,16 @@ class ARGMTEvaluator:
 
         mrr = mean_reciprocal_rank(retrieved_ids, relevant_ids)
 
-        ndcgs, precisions, recalls, hits = [], [], [], []
+        ndcgs, precisions, recalls, f1s, hits = [], [], [], [], []
 
         for i, (retrieved, relevant) in enumerate(zip(retrieved_ids, relevant_ids)):
             rel_scores = relevance_scores[i] if relevance_scores else None
             ndcgs.append(ndcg_at_k(retrieved, relevant, k, rel_scores))
-            precisions.append(precision_at_k(retrieved, relevant, k))
-            recalls.append(recall_at_k(retrieved, relevant, k))
+            p = precision_at_k(retrieved, relevant, k)
+            r = recall_at_k(retrieved, relevant, k)
+            precisions.append(p)
+            recalls.append(r)
+            f1s.append(round((2.0 * p * r) / (p + r), 4) if (p + r) > 0 else 0.0)
             hits.append(hit_rate_at_k(retrieved, relevant, k))
 
         n = len(ndcgs)
@@ -374,6 +392,7 @@ class ARGMTEvaluator:
             f"ndcg@{k}": round(sum(ndcgs) / n, 4),
             f"precision@{k}": round(sum(precisions) / n, 4),
             f"recall@{k}": round(sum(recalls) / n, 4),
+            f"f1@{k}": round(sum(f1s) / n, 4),
             f"hit@{k}": round(sum(hits) / n, 4),
             "num_queries": n,
         }
@@ -418,6 +437,7 @@ class ARGMTEvaluator:
             f"ndcg@{k}": 0.0,
             f"precision@{k}": 0.0,
             f"recall@{k}": 0.0,
+            f"f1@{k}": 0.0,
             f"hit@{k}": 0.0,
             "num_queries": 0,
         }

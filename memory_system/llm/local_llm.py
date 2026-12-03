@@ -162,13 +162,13 @@ class OllamaLLM(BaseLLM):
 # ---------------------------------------------------------------------------
 
 class HuggingFaceLLM(BaseLLM):
-    """Generate via HuggingFace transformers pipeline."""
+    """Generate via HuggingFace transformers with direct model.generate (greedy-safe)."""
 
     def __init__(self, cfg: LLMConfig) -> None:
         super().__init__(cfg)
         try:
             import torch
-            from transformers import AutoModelForCausalLM, AutoTokenizer, pipeline
+            from transformers import AutoModelForCausalLM, AutoTokenizer
 
             model_kwargs: Dict[str, Any] = {"device_map": cfg.hf_device_map}
             if cfg.hf_load_in_4bit:
@@ -177,20 +177,19 @@ class HuggingFaceLLM(BaseLLM):
                     load_in_4bit=True,
                     bnb_4bit_compute_dtype=torch.float16,
                 )
+            elif torch.cuda.is_available():
+                model_kwargs["dtype"] = torch.bfloat16
 
             logger.info(f"[HuggingFaceLLM] Loading '{cfg.hf_model_name}'...")
             t0 = time.perf_counter()
 
-            tokenizer = AutoTokenizer.from_pretrained(cfg.hf_model_name)
-            model = AutoModelForCausalLM.from_pretrained(
+            self._tokenizer = AutoTokenizer.from_pretrained(cfg.hf_model_name)
+            if self._tokenizer.pad_token_id is None:
+                self._tokenizer.pad_token_id = self._tokenizer.eos_token_id
+            self._model = AutoModelForCausalLM.from_pretrained(
                 cfg.hf_model_name, **model_kwargs
             )
-
-            self._pipeline = pipeline(
-                "text-generation",
-                model=model,
-                tokenizer=tokenizer,
-            )
+            self._model.eval()
             self._model_name = cfg.hf_model_name
 
             elapsed = (time.perf_counter() - t0) * 1000
@@ -200,29 +199,69 @@ class HuggingFaceLLM(BaseLLM):
             raise ImportError(f"Install 'transformers torch': {e}")
 
     def generate(self, prompt: str) -> LLMResponse:
+        import torch
+
         start = time.perf_counter()
+        prompt_tokens = estimate_tokens(prompt)
+        completion_tokens = 0
         try:
-            outputs = self._pipeline(
-                prompt,
-                max_new_tokens=self._cfg.max_new_tokens,
-                temperature=self._cfg.temperature,
-                top_p=self._cfg.top_p,
-                do_sample=True,
-                pad_token_id=self._pipeline.tokenizer.eos_token_id,
-                return_full_text=False,
-            )
-            answer = outputs[0]["generated_text"].strip()
+            inputs = self._tokenizer(prompt, return_tensors="pt")
+            device = next(self._model.parameters()).device
+            inputs = {k: v.to(device) for k, v in inputs.items()}
+            prompt_tokens = int(inputs["input_ids"].shape[-1])
+
+            do_sample = self._cfg.temperature > 0.0
+            gen_kwargs: Dict[str, Any] = {
+                "max_new_tokens": self._cfg.max_new_tokens,
+                "do_sample": do_sample,
+                "pad_token_id": self._tokenizer.pad_token_id,
+            }
+            if do_sample:
+                gen_kwargs["temperature"] = self._cfg.temperature
+                gen_kwargs["top_p"] = self._cfg.top_p
+
+            with torch.no_grad():
+                out = self._model.generate(**inputs, **gen_kwargs)
+
+            new_tokens = out[0][prompt_tokens:]
+            completion_tokens = int(new_tokens.shape[0])
+            answer = self._tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
         except Exception as exc:
             logger.error(f"[HuggingFaceLLM] Generation failed: {exc}")
             answer = f"[Error: {exc}]"
 
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         latency_ms = (time.perf_counter() - start) * 1000
         return LLMResponse(
             answer=answer,
             model_used=self._model_name,
-            prompt_tokens=estimate_tokens(prompt),
-            completion_tokens=estimate_tokens(answer),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
             latency_ms=round(latency_ms, 2),
+        )
+
+    def _build_prompt(self, context: BuiltContext, user_query: str) -> str:
+        """Use the model's native chat template when available, else fallback."""
+        if not getattr(self._tokenizer, "chat_template", None):
+            return super()._build_prompt(context, user_query)
+
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": context.system_prompt or self._cfg.system_prompt}
+        ]
+        for msg in context.messages:
+            messages.append({"role": msg.role.value, "content": msg.content})
+
+        if context.context_text:
+            user_content = (
+                f"Context:\n{context.context_text}\n\nQuestion: {user_query}"
+            )
+        else:
+            user_content = user_query
+        messages.append({"role": "user", "content": user_content})
+
+        return self._tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
         )
 
 
