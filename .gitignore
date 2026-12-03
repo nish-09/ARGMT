@@ -1,0 +1,42 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Virtual environments & caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model weights, caches, vector DBs, large datasets, logs
+data/model_cache/
+data/*chromadb/
+data/raw/
+data/processed/
+chroma_store/
+archive/
+logs/
+*.safetensors
+*.bin
+*.sqlite3
+*.gguf
+*.pt
+*.pth
+*.parquet
+*.arrow
+
+# Personal / mentor / reference documents (keep out of repo)
+Research.pdf
+ARGMT_Research_Document.docx
+reference_paper.pdf
+
+# Frontend build / deps
+frontend/node_modules/
+frontend/dist/

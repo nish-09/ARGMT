@@ -17,6 +17,11 @@ cp .env.example .env
 # Edit .env to set your LLM backend, model names, etc.
 ```
 
+> **GPU / CUDA Note:** Plain `pip install -r requirements.txt` installs the CPU build of PyTorch by default. To enable CUDA acceleration on NVIDIA GPUs (tested on RTX 3060 with CUDA 12.6), install the CUDA build first:
+> ```bash
+> pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu126
+> ```
+
 ### 2. Start Ollama (recommended)
 
 If using Ollama as your LLM backend:
