@@ -230,6 +230,7 @@ class RetrievalResult(BaseModel):
     after_threshold: int = Field(default=0)
     after_mmr: int = Field(default=0)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)
+    stage_latencies: Dict[str, float] = Field(default_factory=dict)
 
     # ARGMT additions
     retrieval_depth: Optional[RetrievalDepth] = Field(
@@ -238,6 +239,21 @@ class RetrievalResult(BaseModel):
     adaptive_scores: Optional[List[AdaptiveScore]] = Field(
         default=None, description="ARGMT: Full score breakdowns for all returned chunks"
     )
+
+
+class StageLatencyBreakdown(BaseModel):
+    """Per-stage wall-clock latency breakdown in milliseconds."""
+
+    query_understanding_ms: float = 0.0
+    routing_ms: float = 0.0
+    retrieval_ms: float = 0.0
+    scoring_rerank_ms: float = 0.0
+    context_build_ms: float = 0.0
+    attention_bias_ms: float = 0.0
+    generation_ms: float = 0.0
+    feedback_ms: float = 0.0
+    consolidation_ms: float = 0.0
+    total_ms: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -338,6 +354,7 @@ class ChatResponse(BaseModel):
     retrieval_result: RetrievalResult
     llm_response: LLMResponse
     total_latency_ms: float
+    stage_latencies: Optional[StageLatencyBreakdown] = None
     # ARGMT addition
     consolidation_triggered: bool = Field(
         default=False,

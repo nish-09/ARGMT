@@ -74,9 +74,13 @@ class Retriever:
         routing: RoutingDecision,
         session_id: str,
         memory_type_filter: Optional[MemoryType] = None,
+        apply_scoring: bool = True,
+        apply_mmr: bool = True,
+        strip_embeddings: bool = True,
+        query_emb: Optional[List[float]] = None,
     ) -> RetrievalResult:
         """
-        Execute the full ARGMT retrieval pipeline and return structured results.
+        Execute the ARGMT retrieval pipeline and return structured results.
         """
         start = time.perf_counter()
 
@@ -87,6 +91,7 @@ class Retriever:
                 sources_used=[MemorySource.NONE],
                 latency_ms=0.0,
                 diagnostics={"reason": routing.reasoning},
+                stage_latencies={"fetch_ms": 0.0, "scoring_ms": 0.0, "mmr_ms": 0.0},
             )
 
         query = processed_query.rewritten_query
@@ -98,8 +103,14 @@ class Retriever:
         logger.debug(f"[Retriever] {depth.rationale}")
 
         # Pre-compute query embedding once (shared across all stages)
-        embed_model = get_embedding_model()
-        query_emb = embed_model.embed_query(query)
+        t_fetch0 = time.perf_counter()
+        if query_emb is None:
+            ltm_embed = getattr(self._ltm, "_embed", None)
+            if ltm_embed is not None and hasattr(ltm_embed, "embed_query"):
+                query_emb = ltm_embed.embed_query(query)
+            else:
+                embed_model = get_embedding_model()
+                query_emb = embed_model.embed_query(query)
 
         all_chunks: List[RetrievedChunk] = []
         sources_used: List[MemorySource] = []
@@ -139,17 +150,24 @@ class Retriever:
             or c.score >= self._cfg.similarity_threshold
         ]
         after_threshold = len(all_chunks)
+        fetch_ms = (time.perf_counter() - t_fetch0) * 1000
 
         # ------------------------------------------------------------------
         # 4. ARGMT: Adaptive Relevance Scoring
         # ------------------------------------------------------------------
-        scored_chunks = self._scorer.score_all(query_emb, all_chunks)
-        adaptive_scores: List[AdaptiveScore] = self._scorer.build_score_list(scored_chunks)
+        t_score0 = time.perf_counter()
+        if apply_scoring:
+            scored_chunks = self._scorer.score_all(query_emb, all_chunks)
+            adaptive_scores: List[AdaptiveScore] = self._scorer.build_score_list(scored_chunks)
+        else:
+            scored_chunks = all_chunks
+            adaptive_scores = []
+        scoring_ms = (time.perf_counter() - t_score0) * 1000
 
         # ------------------------------------------------------------------
         # 5. Boost retrieved LTM chunks (if consolidation engine is available)
         # ------------------------------------------------------------------
-        if self._consolidation is not None:
+        if apply_scoring and self._consolidation is not None:
             ltm_ids = [
                 ch.id for ch in scored_chunks
                 if ch.memory_source == MemorySource.LONG_TERM
@@ -160,18 +178,23 @@ class Retriever:
         # ------------------------------------------------------------------
         # 6. MMR re-ranking — using depth-aware mmr_k
         # ------------------------------------------------------------------
-        reranked = self._reranker.rerank(
-            query,
-            scored_chunks,
-            k=depth.mmr_k,            # ARGMT: dynamic mmr_k
-            query_emb=query_emb,
-        )
+        t_mmr0 = time.perf_counter()
+        if apply_mmr:
+            reranked = self._reranker.rerank(
+                query,
+                scored_chunks,
+                k=depth.mmr_k,            # ARGMT: dynamic mmr_k
+                query_emb=query_emb,
+            )
+        else:
+            reranked = scored_chunks
+        mmr_ms = (time.perf_counter() - t_mmr0) * 1000
         after_mmr = len(reranked)
 
-        # Strip internal _embedding metadata to prevent numpy serialization errors
-        for chunk in reranked:
-            if "_embedding" in chunk.metadata:
-                del chunk.metadata["_embedding"]
+        # Optionally strip internal _embedding metadata to prevent serialization issues
+        if strip_embeddings:
+            for chunk in reranked:
+                chunk.metadata.pop("_embedding", None)
 
         latency_ms = (time.perf_counter() - start) * 1000
 
@@ -196,6 +219,11 @@ class Retriever:
             after_mmr=after_mmr,
             retrieval_depth=depth,
             adaptive_scores=adaptive_scores,
+            stage_latencies={
+                "fetch_ms": round(fetch_ms, 2),
+                "scoring_ms": round(scoring_ms, 2),
+                "mmr_ms": round(mmr_ms, 2),
+            },
             diagnostics={
                 "routing": routing.reasoning,
                 "threshold": self._cfg.similarity_threshold,

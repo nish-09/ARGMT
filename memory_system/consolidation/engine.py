@@ -188,13 +188,8 @@ class ConsolidationEngine:
 
     def boost_retrieved(self, chunk_ids: List[str]) -> None:
         """
-        Boost importance_score and access_frequency for recently retrieved chunks.
-
-        Called by the Retriever after every successful LTM retrieval. This
-        implements the "frequently accessed memories gain importance" rule.
-
-        Args:
-            chunk_ids: List of ChromaDB document IDs that were retrieved.
+        Boost importance_score and access_frequency for recently retrieved chunks
+        using a single batched ChromaDB get + update call.
         """
         if not chunk_ids or not self._cfg.enabled:
             return
@@ -202,18 +197,22 @@ class ConsolidationEngine:
         boost = self._cfg.retrieval_importance_boost
         now_iso = datetime.now(tz=timezone.utc).isoformat()
 
-        for doc_id in chunk_ids:
-            try:
-                # Fetch current metadata
-                result = self._ltm._collection.get(
-                    ids=[doc_id], include=["metadatas"]
-                )
-                if not result["ids"]:
-                    continue
+        try:
+            result = self._ltm._collection.get(
+                ids=chunk_ids, include=["metadatas"]
+            )
+            raw_ids = result.get("ids") or []
+            raw_metas = result.get("metadatas") or []
+            if not raw_ids:
+                return
 
-                meta = dict(result["metadatas"][0])
+            update_ids: List[str] = []
+            update_metas: List[Dict] = []
 
-                # Update importance_score
+            for raw_id, raw_meta in zip(raw_ids, raw_metas):
+                doc_id = raw_id[0] if isinstance(raw_id, list) else raw_id
+                meta = dict(raw_meta or {})
+
                 current_importance = float(meta.get("importance_score", "0.5"))
                 new_importance = min(
                     self._argmt_cfg.max_importance_score,
@@ -221,27 +220,21 @@ class ConsolidationEngine:
                 )
                 meta["importance_score"] = str(round(new_importance, 4))
 
-                # Update access_frequency
                 current_freq = int(float(meta.get("access_frequency", "0")))
                 meta["access_frequency"] = str(current_freq + 1)
-
-                # Update last_accessed
                 meta["last_accessed"] = now_iso
 
-                # Write back to ChromaDB
+                update_ids.append(doc_id)
+                update_metas.append(meta)
+
+            if update_ids:
                 self._ltm._collection.update(
-                    ids=[doc_id],
-                    metadatas=[meta],
+                    ids=update_ids,
+                    metadatas=update_metas,
                 )
-
-                logger.debug(
-                    f"[Consolidation] Boosted id='{doc_id}' "
-                    f"importance: {current_importance:.3f}→{new_importance:.3f} "
-                    f"freq: {current_freq}→{current_freq + 1}"
-                )
-
-            except Exception as exc:
-                logger.warning(f"[Consolidation] Boost failed for id='{doc_id}': {exc}")
+                logger.debug(f"[Consolidation] Batched boost for {len(update_ids)} LTM chunks")
+        except Exception as exc:
+            logger.warning(f"[Consolidation] Batched boost failed: {exc}")
 
     def get_stats(self) -> Dict:
         """Return engine statistics."""

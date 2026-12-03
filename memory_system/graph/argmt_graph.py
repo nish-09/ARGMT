@@ -77,8 +77,9 @@ from memory_system.config.models import (
     ProcessedQuery,
     RetrievalResult,
     RetrievedChunk,
+    StageLatencyBreakdown,
 )
-from memory_system.config.observability import get_logger
+from memory_system.config.observability import get_logger, sync_perf_counter
 from memory_system.config.settings import get_settings
 from memory_system.consolidation.engine import ConsolidationEngine
 from memory_system.context.builder import ContextBuilder
@@ -154,7 +155,7 @@ def _make_nodes(c: _Components):
     """
 
     def node_query_processor(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         processed = c.processor.process(state["user_query"])
         return {
             "processed_query": processed,
@@ -162,7 +163,7 @@ def _make_nodes(c: _Components):
         }
 
     def node_memory_router(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         routing = c.router.route(state["processed_query"])
         return {
             "routing_decision": routing,
@@ -177,19 +178,24 @@ def _make_nodes(c: _Components):
         return "retriever"
 
     def node_retriever(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         processed: ProcessedQuery = state["processed_query"]
         routing = state["routing_decision"]
         session_id = state["session_id"]
 
-        # 1. Get dynamic depth
+        # 1. Get dynamic depth & compute query embedding once
         depth = c.depth_controller.get_depth(processed)
+        query_emb = c.embed.embed_query(processed.rewritten_query)
 
-        # 2. Fetch raw candidates (using dynamic top_k)
+        # 2. Fetch raw candidates only (scoring & MMR run in dedicated downstream nodes)
         retrieval_result: RetrievalResult = c.retriever.retrieve(
             processed_query=processed,
             routing=routing,
             session_id=session_id,
+            apply_scoring=False,
+            apply_mmr=False,
+            strip_embeddings=False,
+            query_emb=query_emb,
         )
 
         # Override top_k in retrieval result with dynamic depth
@@ -197,6 +203,7 @@ def _make_nodes(c: _Components):
 
         return {
             "candidate_chunks": retrieval_result.chunks,
+            "query_embedding": query_emb,
             "sources_used": [s.value for s in retrieval_result.sources_used],
             "total_candidates": retrieval_result.total_candidates,
             "retrieval_depth": depth,
@@ -205,7 +212,7 @@ def _make_nodes(c: _Components):
         }
 
     def node_adaptive_scorer(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         processed: ProcessedQuery = state["processed_query"]
         candidates: List[RetrievedChunk] = state.get("candidate_chunks", [])
 
@@ -216,10 +223,9 @@ def _make_nodes(c: _Components):
                 "timing": {**state.get("timing", {}), "adaptive_scorer": _ms(t0)},
             }
 
-        # Compute query embedding once (reuse from retriever if available via metadata)
-        query_emb = c.embed.embed_query(processed.rewritten_query)
+        query_emb = state.get("query_embedding") or c.embed.embed_query(processed.rewritten_query)
 
-        # Score all candidates
+        # Score all candidates once
         scored = c.scorer.score_all(query_emb, candidates)
         adaptive_scores = c.scorer.build_score_list(scored)
 
@@ -238,7 +244,7 @@ def _make_nodes(c: _Components):
         }
 
     def node_mmr_reranker(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         processed: ProcessedQuery = state["processed_query"]
         scored: List[RetrievedChunk] = state.get("scored_chunks", [])
         depth = state.get("retrieval_depth")
@@ -250,7 +256,7 @@ def _make_nodes(c: _Components):
                 "timing": {**state.get("timing", {}), "mmr_reranker": _ms(t0)},
             }
 
-        query_emb = c.embed.embed_query(processed.rewritten_query)
+        query_emb = state.get("query_embedding") or c.embed.embed_query(processed.rewritten_query)
         reranked = c.reranker.rerank(
             query=processed.rewritten_query,
             candidates=scored,
@@ -258,17 +264,14 @@ def _make_nodes(c: _Components):
             query_emb=query_emb,
         )
 
-        # Strip internal embeddings
-        for chunk in reranked:
-            chunk.metadata.pop("_embedding", None)
-
+        # Keep _embedding for ContextBuilder._deduplicate; stripped in node_context_builder
         return {
             "reranked_chunks": reranked,
             "timing": {**state.get("timing", {}), "mmr_reranker": _ms(t0)},
         }
 
     def node_context_builder(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         session_id = state["session_id"]
         reranked = state.get("reranked_chunks", [])
         settings = get_settings()
@@ -289,6 +292,11 @@ def _make_nodes(c: _Components):
             system_prompt=settings.llm.system_prompt,
         )
 
+        # Strip internal _embedding metadata after deduplication
+        for chunk in reranked:
+            if chunk.metadata:
+                chunk.metadata.pop("_embedding", None)
+
         return {
             "chat_history": history,
             "built_context": built_context,
@@ -296,7 +304,7 @@ def _make_nodes(c: _Components):
         }
 
     def node_llm_generator(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         context = state["built_context"]
         user_query = state["user_query"]
 
@@ -322,7 +330,7 @@ def _make_nodes(c: _Components):
         return {}
 
     def node_feedback_analyzer(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         session_id = state["session_id"]
         user_query = state["user_query"]
         answer = state.get("final_answer", "")
@@ -344,7 +352,7 @@ def _make_nodes(c: _Components):
         }
 
     def node_consolidation_engine(state: ARGMTState) -> Dict[str, Any]:
-        t0 = time.perf_counter()
+        t0 = sync_perf_counter()
         session_id = state["session_id"]
         turn_count = c.stm.session_turn_count(session_id)
 
@@ -374,7 +382,7 @@ def _make_nodes(c: _Components):
 
 
 def _ms(t0: float) -> float:
-    return round((time.perf_counter() - t0) * 1000, 2)
+    return round((sync_perf_counter() - t0) * 1000, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -514,6 +522,22 @@ class ARGMTPipeline:
 
         consolidation_triggered = state.get("consolidation_result") is not None
 
+        timing = state.get("timing", {}) or {}
+        stage_latencies = StageLatencyBreakdown(
+            query_understanding_ms=timing.get("query_processor", 0.0),
+            routing_ms=timing.get("memory_router", 0.0),
+            retrieval_ms=timing.get("retriever", 0.0),
+            scoring_rerank_ms=round(
+                timing.get("adaptive_scorer", 0.0) + timing.get("mmr_reranker", 0.0), 2
+            ),
+            context_build_ms=timing.get("context_builder", 0.0),
+            attention_bias_ms=0.0,
+            generation_ms=timing.get("llm_generator", 0.0),
+            feedback_ms=timing.get("feedback_analyzer", 0.0),
+            consolidation_ms=timing.get("consolidation", 0.0),
+            total_ms=total_ms,
+        )
+
         logger.info(
             f"[ARGMTPipeline] chat done | session='{session_id}' "
             f"total={total_ms}ms | "
@@ -527,6 +551,7 @@ class ARGMTPipeline:
             retrieval_result=retrieval_result,
             llm_response=llm_response,
             total_latency_ms=total_ms,
+            stage_latencies=stage_latencies,
             consolidation_triggered=consolidation_triggered,
         )
 
