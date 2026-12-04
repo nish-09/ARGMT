@@ -1,0 +1,24 @@
+{
+  "seed": 42,
+  "hotpotqa_distractor": {
+    "dataset": "hotpotqa/hotpot_qa",
+    "config": "distractor",
+    "router_train": {
+      "split": "train",
+      "offset": 0,
+      "limit": 400
+    },
+    "dev": {
+      "split": "validation",
+      "offset": 0,
+      "limit": 200,
+      "note": "Used for Phase 1 router threshold tuning (0:150) and Phase 2 alpha/norm/layer pilot (0:200)."
+    },
+    "test": {
+      "split": "validation",
+      "offset": 1000,
+      "limit": 500,
+      "note": "STRICTLY HELD OUT until Phase 4 final evaluation."
+    }
+  }
+}
