@@ -198,12 +198,21 @@ class HuggingFaceLLM(BaseLLM):
         except ImportError as e:
             raise ImportError(f"Install 'transformers torch': {e}")
 
-    def generate(self, prompt: str) -> LLMResponse:
+    def generate(
+        self,
+        prompt: str,
+        r_token: Optional[Any] = None,
+        query_token_start: int = 0,
+        alpha: float = 0.0,
+        layer_scope: str = "mid_late",
+    ) -> LLMResponse:
         import torch
+        from memory_system.llm.relevance_attention import relevance_attention_context
 
         start = time.perf_counter()
         prompt_tokens = estimate_tokens(prompt)
         completion_tokens = 0
+        bias_ms = 0.0
         try:
             inputs = self._tokenizer(prompt, return_tensors="pt")
             device = next(self._model.parameters()).device
@@ -221,7 +230,16 @@ class HuggingFaceLLM(BaseLLM):
                 gen_kwargs["top_p"] = self._cfg.top_p
 
             with torch.no_grad():
-                out = self._model.generate(**inputs, **gen_kwargs)
+                with relevance_attention_context(
+                    self._model,
+                    r_token=r_token,
+                    query_token_start=query_token_start,
+                    alpha=alpha,
+                    layer_scope=layer_scope,
+                ) as inj:
+                    out = self._model.generate(**inputs, **gen_kwargs)
+                    if inj is not None:
+                        bias_ms = inj.bias_build_ms
 
             new_tokens = out[0][prompt_tokens:]
             completion_tokens = int(new_tokens.shape[0])
@@ -239,6 +257,7 @@ class HuggingFaceLLM(BaseLLM):
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             latency_ms=round(latency_ms, 2),
+            metadata={"attention_bias_ms": round(bias_ms, 2), "alpha": alpha},
         )
 
     def _build_prompt(self, context: BuiltContext, user_query: str) -> str:
