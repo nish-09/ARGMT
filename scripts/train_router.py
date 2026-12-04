@@ -264,14 +264,16 @@ def main() -> None:
     processor = QueryProcessor()
 
     print(f"Loading tokenizer & model '{args.model_name}'...")
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+    local_candidate = ROOT / "data" / "model_cache" / args.model_name.split("/")[-1]
+    load_target = str(local_candidate) if local_candidate.exists() else args.model_name
+    tokenizer = AutoTokenizer.from_pretrained(load_target)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
     model_kwargs: Dict[str, Any] = {"device_map": "auto"}
     if torch.cuda.is_available():
         model_kwargs["dtype"] = torch.bfloat16
-    model = AutoModelForCausalLM.from_pretrained(args.model_name, **model_kwargs)
+    model = AutoModelForCausalLM.from_pretrained(load_target, **model_kwargs)
     model.eval()
 
     print(f"Loading HotpotQA train ({args.n_train}) and dev ({args.n_dev})...")
