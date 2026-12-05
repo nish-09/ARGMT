@@ -440,12 +440,47 @@ def main() -> None:
     layer_scopes = ["all", "mid_late"]
     norm_modes = ["centered", "nonneg_minmax"]
 
+    cache_path = Path(args.out_json).with_name("phase2_pilot_cache.json")
+    cache: Dict[str, Any] = (
+        json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+    )
+
+    def run_cached(
+        tag: str,
+        model_obj: AutoModelForCausalLM,
+        tok_obj: AutoTokenizer,
+        alpha: float,
+        layer_scope: str,
+        norm_mode: str,
+        score_mode: str = "retriever",
+        order_mode: str = "ranked",
+    ) -> Tuple[Dict[str, Any], List[float]]:
+        key = f"{tag}|a={alpha}|ls={layer_scope}|nm={norm_mode}|sm={score_mode}|om={order_mode}"
+        if key in cache:
+            entry = cache[key]
+            return entry["summary"], entry["f1s"]
+        summary, f1s = evaluate_config(
+            prepared,
+            model_obj,
+            tok_obj,
+            alpha=alpha,
+            layer_scope=layer_scope,
+            norm_mode=norm_mode,
+            score_mode=score_mode,
+            order_mode=order_mode,
+            seed=args.seed,
+        )
+        cache[key] = {"summary": summary, "f1s": f1s}
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cache), encoding="utf-8")
+        return summary, f1s
+
     # 1. Qwen2.5-1.5B-Instruct full sweep
     print("\n--- Loading Qwen/Qwen2.5-1.5B-Instruct ---", flush=True)
     m15, tok15 = load_hf_model("Qwen/Qwen2.5-1.5B-Instruct")
     t0 = time.perf_counter()
-    base15_sum, base15_f1s = evaluate_config(
-        prepared, m15, tok15, alpha=0.0, layer_scope="mid_late", norm_mode="centered", seed=args.seed
+    base15_sum, base15_f1s = run_cached(
+        "1.5b", m15, tok15, alpha=0.0, layer_scope="mid_late", norm_mode="centered"
     )
     print(f"[1.5B] alpha=0.0 | F1={base15_sum['answer_f1']:.4f} EM={base15_sum['answer_em']:.4f} ({time.perf_counter()-t0:.1f}s)", flush=True)
 
@@ -458,8 +493,8 @@ def main() -> None:
             for a in alphas:
                 if a == 0.0:
                     continue
-                res, f1s = evaluate_config(
-                    prepared, m15, tok15, alpha=a, layer_scope=ls, norm_mode=nm, seed=args.seed
+                res, f1s = run_cached(
+                    "1.5b", m15, tok15, alpha=a, layer_scope=ls, norm_mode=nm
                 )
                 boot = paired_bootstrap_ci(f1s, base15_f1s, seed=args.seed)
                 res["delta_f1_vs_0"] = boot["mean_diff"]
@@ -483,18 +518,23 @@ def main() -> None:
 
     # Controls on 1.5B at best config
     b_ls, b_nm, b_a = best_cfg_15["layer_scope"], best_cfg_15["norm_mode"], best_cfg_15["alpha"]
-    ctrl15_shuffled, ctrl15_shuf_f1s = evaluate_config(
-        prepared, m15, tok15, alpha=b_a, layer_scope=b_ls, norm_mode=b_nm, score_mode="shuffled", seed=args.seed
+    ctrl15_shuffled, ctrl15_shuf_f1s = run_cached(
+        "1.5b", m15, tok15, alpha=b_a, layer_scope=b_ls, norm_mode=b_nm, score_mode="shuffled"
     )
-    ctrl15_oracle, ctrl15_ora_f1s = evaluate_config(
-        prepared, m15, tok15, alpha=b_a, layer_scope=b_ls, norm_mode=b_nm, score_mode="oracle", seed=args.seed
+    ctrl15_oracle, ctrl15_ora_f1s = run_cached(
+        "1.5b", m15, tok15, alpha=b_a, layer_scope=b_ls, norm_mode=b_nm, score_mode="oracle"
     )
-    ctrl15_unord, ctrl15_unord_f1s = evaluate_config(
-        prepared, m15, tok15, alpha=0.0, layer_scope=b_ls, norm_mode=b_nm, order_mode="original", seed=args.seed
+    ctrl15_unord, ctrl15_unord_f1s = run_cached(
+        "1.5b", m15, tok15, alpha=0.0, layer_scope=b_ls, norm_mode=b_nm, order_mode="original"
     )
     ctrl15_shuffled["vs_alpha0"] = paired_bootstrap_ci(ctrl15_shuf_f1s, base15_f1s, seed=args.seed)
     ctrl15_oracle["vs_alpha0"] = paired_bootstrap_ci(ctrl15_ora_f1s, base15_f1s, seed=args.seed)
     ctrl15_unord["vs_alpha0"] = paired_bootstrap_ci(ctrl15_unord_f1s, base15_f1s, seed=args.seed)
+    print(
+        f"[1.5B controls] shuf={ctrl15_shuffled['answer_f1']:.4f} "
+        f"oracle={ctrl15_oracle['answer_f1']:.4f} unord={ctrl15_unord['answer_f1']:.4f}",
+        flush=True,
+    )
     controls_15 = {
         "filter_order_only_alpha_0": base15_sum,
         "unordered_alpha_0": ctrl15_unord,
@@ -507,8 +547,8 @@ def main() -> None:
     # 2. Qwen2.5-3B-Instruct verification across all alphas + both layer_scopes at best norm_mode
     print("\n--- Loading Qwen/Qwen2.5-3B-Instruct ---", flush=True)
     m3, tok3 = load_hf_model("Qwen/Qwen2.5-3B-Instruct")
-    base3_sum, base3_f1s = evaluate_config(
-        prepared, m3, tok3, alpha=0.0, layer_scope=b_ls, norm_mode=b_nm, seed=args.seed
+    base3_sum, base3_f1s = run_cached(
+        "3b", m3, tok3, alpha=0.0, layer_scope=b_ls, norm_mode=b_nm
     )
     print(f"[3B] alpha=0.0 | F1={base3_sum['answer_f1']:.4f} EM={base3_sum['answer_em']:.4f}", flush=True)
 
@@ -520,8 +560,8 @@ def main() -> None:
         for a in alphas:
             if a == 0.0:
                 continue
-            res, f1s = evaluate_config(
-                prepared, m3, tok3, alpha=a, layer_scope=ls, norm_mode=b_nm, seed=args.seed
+            res, f1s = run_cached(
+                "3b", m3, tok3, alpha=a, layer_scope=ls, norm_mode=b_nm
             )
             boot = paired_bootstrap_ci(f1s, base3_f1s, seed=args.seed)
             res["delta_f1_vs_0"] = boot["mean_diff"]
@@ -544,18 +584,23 @@ def main() -> None:
                 }
 
     b3_ls, b3_nm, b3_a = best_cfg_3["layer_scope"], best_cfg_3["norm_mode"], best_cfg_3["alpha"]
-    ctrl3_shuffled, ctrl3_shuf_f1s = evaluate_config(
-        prepared, m3, tok3, alpha=b3_a, layer_scope=b3_ls, norm_mode=b3_nm, score_mode="shuffled", seed=args.seed
+    ctrl3_shuffled, ctrl3_shuf_f1s = run_cached(
+        "3b", m3, tok3, alpha=b3_a, layer_scope=b3_ls, norm_mode=b3_nm, score_mode="shuffled"
     )
-    ctrl3_oracle, ctrl3_ora_f1s = evaluate_config(
-        prepared, m3, tok3, alpha=b3_a, layer_scope=b3_ls, norm_mode=b3_nm, score_mode="oracle", seed=args.seed
+    ctrl3_oracle, ctrl3_ora_f1s = run_cached(
+        "3b", m3, tok3, alpha=b3_a, layer_scope=b3_ls, norm_mode=b3_nm, score_mode="oracle"
     )
-    ctrl3_unord, ctrl3_unord_f1s = evaluate_config(
-        prepared, m3, tok3, alpha=0.0, layer_scope=b3_ls, norm_mode=b3_nm, order_mode="original", seed=args.seed
+    ctrl3_unord, ctrl3_unord_f1s = run_cached(
+        "3b", m3, tok3, alpha=0.0, layer_scope=b3_ls, norm_mode=b3_nm, order_mode="original"
     )
     ctrl3_shuffled["vs_alpha0"] = paired_bootstrap_ci(ctrl3_shuf_f1s, base3_f1s, seed=args.seed)
     ctrl3_oracle["vs_alpha0"] = paired_bootstrap_ci(ctrl3_ora_f1s, base3_f1s, seed=args.seed)
     ctrl3_unord["vs_alpha0"] = paired_bootstrap_ci(ctrl3_unord_f1s, base3_f1s, seed=args.seed)
+    print(
+        f"[3B controls] shuf={ctrl3_shuffled['answer_f1']:.4f} "
+        f"oracle={ctrl3_oracle['answer_f1']:.4f} unord={ctrl3_unord['answer_f1']:.4f}",
+        flush=True,
+    )
     controls_3 = {
         "filter_order_only_alpha_0": base3_sum,
         "unordered_alpha_0": ctrl3_unord,
